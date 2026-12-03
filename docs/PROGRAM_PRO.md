@@ -6,9 +6,9 @@
 | **Program (Devnet)** | `9nJ9wghEHY8bnsJQYrqV77uC9y4ccFHcCT1XyJxAkBVR` |
 | **IDL (JSON)** | [`../idl/rise_pro.json`](../idl/rise_pro.json) (its `address` is the mainnet id; on devnet, override it with the devnet id) |
 
-A single Anchor program owns the bonding curve, the floor, lending, leverage, floor raises, the reflection reward system and [launch markets](#launch-markets) (fixed-supply SOL tokens that migrate to Raydium). One cash vault per market holds two book-entry ledgers (`floor_reserve`, `price_reserve`); sells always exit at or above the floor value (Law 1).
+A single Anchor program owns the bonding curve, the floor, lending, leverage, floor raises, the reflection reward system and [launch markets](#launch-markets) (fixed-supply tokens on SOL or any launch-enabled listed collateral, that migrate to Raydium). One cash vault per market holds two book-entry ledgers (`floor_reserve`, `price_reserve`); sells always exit at or above the floor value (Law 1).
 
-This page documents the instructions an integrator or user wallet actually builds. Protocol-operated instructions (floor raises, reflection epochs, admin/config) are in the [IDL](../idl/rise_pro.json) and their effects are documented as events in [Indexing (Pro)](./INDEXING_PRO.md).
+This page documents the instructions an integrator or user wallet actually builds. Protocol-operated instructions (floor raises, reflection epochs, admin/config) are in the [IDL](../idl/rise_pro.json) and their effects are documented as events in [Indexing (Pro)](./INDEXING_PRO.md). The exceptions are the launch-market crank and admin instructions, documented under [Launch markets](#launch-markets).
 
 ---
 
@@ -33,6 +33,8 @@ This page documents the instructions an integrator or user wallet actually build
 | 15 | [`distribute_reflection`](#15-distribute_reflection) | Reflection: pay holders |
 | 16 | [`close_reflection_epoch`](#16-close_reflection_epoch) | Reflection: close an epoch |
 
+The crank-only launch instructions (`graduate`, `claim_lp_fees`) are covered in [Graduation and LP fees (crank)](#graduation-and-lp-fees-crank), and the admin instruction `set_collateral_launch_params` in [Listing a collateral for launch markets (admin)](#listing-a-collateral-for-launch-markets-admin).
+
 ---
 
 ## PDA seed reference
@@ -53,6 +55,8 @@ All PDAs derive under the Rise Pro program id.
 | `reflection_vault` | `["reflection_vault", market]` | per market |
 | `position` | `["position", market, owner]` | per wallet per market |
 | `launch_pool` | `["launch_pool", market]` | per launch market — its Raydium CPMM pool after graduation |
+| `pool_authority` | `["pool_auth", market]` | per launch market — creates the Raydium pool, owns the locked LP's fee NFT |
+| `support_mint` | `["support_mint", mint_main]` under the **Raydium CP-Swap program** (`CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C` mainnet, `DRaycpLY18LhpbydsBWbVJtxpNv9oXPgjRSfpF2bWpYb` devnet), **not** Rise | per collateral — Raydium's whitelist for a Token-2022 collateral CP-Swap does not pool by default (see [Token-2022 collateral and xStocks](#token-2022-collateral-and-xstocks)) |
 | `event_authority` | `["__event_authority"]` | Anchor event-CPI |
 
 ---
@@ -371,7 +375,7 @@ Sweep a market's accrued creator fees. Signed by whoever is **currently** `marke
 
 ## Launch markets
 
-A launch market (`market_kind = 1`) is a fixed-supply SOL token. It sells on a fixed exponential curve until a sale cap is filled, then migrates automatically to a Raydium CPMM pool whose LP is locked forever. Three instructions are user-facing: [`init_launch_market`](#11-init_launch_market), [`launch_buy`](#12-launch_buy) and [`launch_sell`](#13-launch_sell). Migration (`graduate`) is run by Rise's crank. Nobody else can call it, and nothing is needed from the integrator.
+A launch market (`market_kind = 1`) is a fixed-supply token on SOL or on any listed collateral the admin has enabled for launches. It sells on a fixed exponential curve until a sale cap is filled, then migrates automatically to a Raydium CPMM pool whose LP is locked forever. The collateral (`mint_main`) and the graduation tier (the raise) are picked at creation. Three instructions are user-facing: [`init_launch_market`](#11-init_launch_market), [`launch_buy`](#12-launch_buy) and [`launch_sell`](#13-launch_sell). Migration (`graduate`) is run by Rise's crank. Nobody else can call it, and nothing is needed from the integrator.
 
 The classic instructions (`buy`, `sell`, `deposit`, `borrow`, `leverage_*`, `raise_floor_excess_liquidity`, reflection) reject a launch market with `NotForLaunchMarket` (7012). The permissionless `raise_floor_preserve_area` does work on launch markets: it is the only thing that raises their floor (Rise's crank sends it after buys). `claim_creator_fees` works as on any market.
 
@@ -379,26 +383,36 @@ The classic instructions (`buy`, `sell`, `deposit`, `borrow`, `leverage_*`, `rai
 
 | | |
 |---|---|
-| Collateral | SOL only (`mint_main` = wSOL `So11111111111111111111111111111111111111112`, SPL Token). Trades go through the trader's wSOL ATA: wrap before a buy, unwrap after. |
-| Token | Token-2022, **9 decimals**, ticker suffix `rise` (vanity mint), inline metadata |
+| Collateral | **wSOL** (`So11111111111111111111111111111111111111112`, SPL Token), or **any collateral listed with `set_collateral_config` whose launch raises are set** with [`set_collateral_launch_params`](#listing-a-collateral-for-launch-markets-admin). The collateral can be an SPL Token or a Token-2022 mint (see [Token-2022 collateral and xStocks](#token-2022-collateral-and-xstocks)). Trades go through the trader's collateral account; on wSOL that means wrap before a buy and unwrap after, on any other collateral there is no wrap. |
+| Token | Token-2022, **9 decimals**, ticker suffix `rise` (vanity mint), inline metadata. On non-wSOL collateral the token's 9 decimals can differ from the collateral's (USDC 6, xStocks 8): `token_decimals` is not the collateral's decimals there. |
 | Total supply | **1,000,000,000** tokens (`1e18` raw). All of it is minted once into the market's inventory at creation, then the **mint authority is revoked**. |
 | Sale cap (`sale_cap`) | **719,000,000** tokens (`719e15` raw), sold on the curve. The other **281,000,000** tokens seed the Raydium pool. |
-| Curve | `P(x) = P0 · e^(k·x)`, where `x` = tokens sold (`market.token_supply`, raw). It is **×10** from the first token to the cap (`k · sale_cap = ln 10`). The curve is identical for every launch market and has no creator parameters. |
-| Raise | **≈ 85 SOL** fills the cap (84.9996 SOL net of fees), on mainnet and devnet. |
-| Price | 3.0246e-8 SOL per token at launch (≈ 30.2 SOL market cap) and 3.0246e-7 at the cap (≈ 302 SOL market cap). |
-| Floor (`floor_price`) | Starts at `P0`. Buys never move it: only `raise_floor_preserve_area` raises it, capped at **70 % of `vault SOL / tokens sold`** (`LaunchFloorCapExceeded`, 7017). Trades price on the effective curve (floor band, ramp, curve); sells are paid the curve value and never below the floor. |
-| Fees | `buy_fee_mbps` / `sell_fee_mbps` are snapshotted from the current fee config at creation. The fee splits team / creator only: `fees_floor = 0` and there is no reflection. |
+| Curve | `P(x) = P0 · e^(k·x)`, where `x` = tokens sold (`market.token_supply`, raw). It is **×10** from the first token to the cap (`k · sale_cap = ln 10`), with the same `k` (`LAUNCH_CURVE_K_Q96` = 253_726_823_297) on every launch market. No creator parameters: `P0` is fixed by the collateral and tier. **wSOL:** `char_params = [P0, P0·k, P0, k]` with the tier constants `LAUNCH_CURVE_P0_Q64` = 557_934_140_483 (tier 0), `LAUNCH_CURVE_P0_25K_Q64` = 656_393_106_450 (tier 1) and `LAUNCH_CURVE_P0_69K_Q64` = 1_818_208_904_868 (tier 2). **Other collateral:** the pure form `char_params = [P0, 0, P0, k]` with `P0 = floor(R · LAUNCH_CURVE_K_Q96 / (9 · 2^32))` (`p0_from_raise`), `R` = the tier's raise. `P0` is frozen in the market at creation. |
+| Raise (graduation tier) | The collateral the vault holds when the cap is sold, picked per market with `args.graduation_tier` (see the tier table below). Start market cap ≈ `0.3558 · R`, graduation market cap ≈ `3.558 · R`. |
+| Price (tier 0, wSOL) | 3.0246e-8 SOL per token at launch (≈ 30.2 SOL market cap) and 3.0246e-7 at the cap (≈ 302 SOL market cap). Other tiers and collaterals scale with `R`. |
+| Floor (`floor_price`) | Starts at `P0`. Buys never move it: only `raise_floor_preserve_area` raises it, capped at **70 % of `vault collateral / tokens sold`** (`LaunchFloorCapExceeded`, 7017). Trades price on the effective curve (floor band, ramp, curve); sells are paid the curve value and never below the floor. |
+| Fees | `buy_fee_mbps` / `sell_fee_mbps` are snapshotted from the current fee config at creation. The fee splits team / creator only: `fees_floor = 0` and there is no reflection. Fees, and the LP fees collected after graduation, are paid in the market's collateral. |
 | Flags | `CAN_BUY \| CAN_SELL \| CAN_RAISE_FLOOR` |
+
+**Graduation tiers.** `R` is in raw units of `mint_main`.
+
+| Tier | wSOL | Other collateral |
+|---|---|---|
+| `0` | **85 SOL** (84.9996 SOL net of fees fills the cap) | not offered (`LaunchTierUnavailable`, 7019) |
+| `1` ("25k") | **100 SOL** | `collateral_config.launch_raise_raw[0]`; `0` = not offered |
+| `2` ("69k") | **277 SOL** | `collateral_config.launch_raise_raw[1]`; `0` = not offered |
+
+Example on USDC (6 decimals): raises `7_025_800_000` and `19_392_000_000`, i.e. 7,025.8 USDC (≈ 25k USDC market cap at graduation) and 19,392 USDC (≈ 69k). The wSOL tiers are constants, the same on mainnet and devnet.
 
 ### Phases (`market.launch_phase`)
 
 | Phase | Name | What happens |
 |---|---|---|
 | `0` | Bonding | `launch_buy` / `launch_sell` trade on the curve. |
-| `1` | Graduating | The buy that fills the last token of the sale cap sets this phase and emits `LaunchReadyEvent`. Trading on the program stops: both instructions fail with `LaunchWrongPhase` (7013). Rise's crank runs `graduate` within seconds. |
-| `2` | Graduated | The vault SOL (minus the migration fee) and the 281M tokens are in a Raydium CPMM pool. The LP is locked and `MarketGraduatedEvent` is emitted. **Trade on Raydium from now on**: the pool address is the PDA `["launch_pool", market]` of this program, owned by Raydium CPMM (`CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C` on mainnet, `DRaycpLY18LhpbydsBWbVJtxpNv9oXPgjRSfpF2bWpYb` on devnet). |
+| `1` | Graduating | The buy that fills the last token of the sale cap sets this phase and emits `LaunchReadyEvent`. Trading on the program stops: both instructions fail with `LaunchWrongPhase` (7013). Rise's crank runs `graduate` within seconds. There is no way back to bonding and no refund path: on non-wSOL collateral a third party can block graduation (see [Accepted risk](#accepted-risk-a-full-market-stuck-before-graduation)). |
+| `2` | Graduated | The vault collateral (minus the migration fee on wSOL; the whole vault on other collateral) and the 281M tokens are in a Raydium CPMM pool. The LP is locked and `MarketGraduatedEvent` is emitted. **Trade on Raydium from now on**: the pool address is the PDA `["launch_pool", market]` of this program, owned by Raydium CPMM (`CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C` on mainnet, `DRaycpLY18LhpbydsBWbVJtxpNv9oXPgjRSfpF2bWpYb` on devnet). |
 
-The migration fee (Raydium's pool-creation fee plus the pool account rents) is taken from the raise, never from the creator or the traders. `MarketGraduatedEvent.migration_fee` reports it.
+On wSOL the migration fee (Raydium's pool-creation fee plus the pool account rents) is taken from the raise, never from the creator or the traders. `MarketGraduatedEvent.migration_fee` reports it. Lamports cannot be taken out of another collateral, so on other collateral the whole vault goes into the pool, the crank pays that cost (≈ 0.2 SOL) and `migration_fee` is `0`.
 
 ### Reading a launch market
 
@@ -410,16 +424,25 @@ Decode the `Market` account with the IDL. The fields a script needs:
 | Phase | `launch_phase` (u8 at offset **680**) |
 | Tokens sold (`x`) | `token_supply` |
 | Sale cap | `sale_cap` (u64 at offset **681**) |
-| Curve | `char_params` (`[P0, P0·k, P0, k]` at creation; `P0` Q64.64 lamports per raw token, `k` Q64.96 per raw token, `curve_kind = 3`), plus `hinge_x`, `ramp_start_x`, `ramp_scalar`, `x2_cached`, `m_x1_cached`. A sell can rewrite them (`LaunchCurveRefitEvent`), so **always quote from the account's current fields**. |
-| Floor | `floor_price` (Q64.64 lamports per raw token) |
-| SOL in the vault | The **SPL balance of `vault`** (u64 at offset 64 of the token account). `floor_reserve` mirrors it after every launch trade. |
+| Curve | `char_params` (at creation `[P0, P0·k, P0, k]` on wSOL, `[P0, 0, P0, k]` on other collateral; `P0` Q64.64 raw `mint_main` per raw token, `k` Q64.96 per raw token, `curve_kind = 3`), plus `hinge_x`, `ramp_start_x`, `ramp_scalar`, `x2_cached`, `m_x1_cached`. A sell can rewrite them (`LaunchCurveRefitEvent`), so **always quote from the account's current fields**. |
+| Floor | `floor_price` (Q64.64 raw `mint_main` per raw token) |
+| Collateral in the vault | The **token balance of `vault`**, raw `mint_main` (u64 at offset 64 of the token account, for SPL Token and Token-2022 accounts alike). `floor_reserve` mirrors it after every launch trade. |
 | Graduation slot | `graduated_slot` (0 until phase 2) |
+| Collateral | `mint_main`; its decimals come from the mint (or its `CollateralConfig`), not from `token_decimals` |
+| Graduation tier | `graduation_tier` (u8 at offset **698**): `0` = 85 SOL, `1` = 25k, `2` = 69k |
+| Target raise | `launch_raise_raw` (u64 at offset **699**, raw `mint_main`): 85e9 / 100e9 / 277e9 on wSOL, `collateral_config.launch_raise_raw[tier − 1]` elsewhere. Use it for progress bars (`vault balance / launch_raise_raw`). |
+
+The account size (725) and every other offset are unchanged by these two fields. **`launch_raise_raw == 0` on a launch market means "not recorded"** (created before the upgrade, always wSOL), not tier 0: such a market also reads `graduation_tier == 0` whatever its tier. Derive the tier from `char_params[0]` (`P0`) against the three wSOL constants instead.
 
 `curve_kind = 2` marks a market from a retired launch curve. Those markets are frozen and cannot be traded.
 
 **Quoting.** A buy first takes the fee off `cash_in` (`fee = ceil(cash_in × buy_fee_mbps / 1e6)`), then fills the net amount along the effective curve (floor band, ramp, curve) built from the market's current fields. An off-chain quote must reproduce the program's fixed-point math to land on the exact raw amount. The [SDK](https://github.com/riserich/SDK) ships a bit-exact mirror: `v2.quoteLaunchBuy(market, cashIn, vaultBalance)` and `v2.quoteLaunchSell(market, tokenIn, vaultBalance)`; `v2.launchSpotPrice` gives the current price.
 
+The pure curve form (`char_params[1] == 0`, `m == 0`) is stored at creation only on non-wSOL markets, and every amount and price there is in raw `mint_main` at the collateral's decimals. An off-chain mirror that hardcodes the SOL tier constants, the 85 SOL raise or the `[P0, P0·k, …]` shape will misquote those markets: read `char_params` and `launch_raise_raw` from the account. The program's parity vectors (`VEC25K` and `VEC69K` for the wSOL tiers, `VECUSDC25K` and `VECUSDC69K` for the pure form, in `programs/rise/src/instructions/launch/mod.rs`) are the reference to test a mirror against. Check that your SDK version's launch mirror handles the pure form before quoting non-wSOL markets.
+
 ### Building the transactions
+
+On wSOL:
 
 | Step | `launch_buy` | `launch_sell` |
 |---|---|---|
@@ -427,13 +450,23 @@ Decode the `Market` account with the IDL. The fields a script needs:
 | 2 | `launch_buy(cash_in, min_token_out)` | `launch_sell(token_in, min_cash_out, None)` |
 | 3 | Close the wSOL ATA to unwrap. On a cap-filling buy this also **refunds the unused SOL**. | Close the wSOL ATA to unwrap the payout |
 
+On any other collateral:
+
+| Step | `launch_buy` | `launch_sell` |
+|---|---|---|
+| 1 | Create the trader's token ATA (idempotent). The trader's collateral account (ATA of `mint_main` under the collateral's token program) must already hold `cash_in` | Create the trader's collateral ATA under the collateral's token program (idempotent) |
+| 2 | `launch_buy(cash_in, min_token_out)` | `launch_sell(token_in, min_cash_out, None)` |
+| 3 | Nothing: no wrap, no `syncNative`, no close. On a cap-filling buy the unused collateral simply stays in the account. | Nothing: the payout lands in the collateral account |
+
+Pass the collateral's token program (SPL Token or Token-2022) as `token_program_main`. A paused Token-2022 collateral (xStocks are Pausable) makes buys and sells revert until the issuer unpauses it.
+
 Use 200k CU for a buy and **400k CU for a sell**. The program creates no accounts: the receiving account must already exist. Every account below is a fixed derivation from the mint, so no lookup is needed beyond the market account.
 
 ---
 
 ### 11. `init_launch_market`
 
-Create a launch market. This is the same flow as `init_market` (vanity mint with inline metadata, vault, creator claim, fee snapshot, `MarketInitializedEvent` with `market_kind = 1`), but there are no curve arguments, because the curve is a constant. The whole supply is minted into the inventory and the mint authority is revoked. To make the creator's first buy, append a `launch_buy` to the **same transaction**, so nobody can buy before them.
+Create a launch market. This is the same flow as `init_market` (vanity mint with inline metadata, vault, creator claim, fee snapshot, `MarketInitializedEvent` with `market_kind = 1`), but there are no curve arguments: the curve is fixed by the collateral and the graduation tier. The whole supply is minted into the inventory and the mint authority is revoked. To make the creator's first buy, append a `launch_buy` to the **same transaction**, so nobody can buy before them.
 
 **Args**
 
@@ -443,8 +476,9 @@ Create a launch market. This is the same flow as `init_market` (vanity mint with
 | `args.metadata.name` | `string` | 1–32 bytes. `rise`, `riserich` and `risedotrich` are reserved (`ReservedName`, 6302). |
 | `args.metadata.symbol` | `string` | 1–10 bytes, same reserved list. |
 | `args.metadata.uri` | `string` | ≤ 200 bytes, the metadata JSON URL. |
+| `args.graduation_tier` | `u8` | `0` = 85 SOL, `1` = 25k, `2` = 69k (see [Graduation tiers](#at-a-glance)). Trailing and **optional on the wire**: a payload that ends after `uri` reads as `0`. Tier `0` is only offered on wSOL; on other collateral tiers `1` and `2` need a non-zero raise in the collateral's `launch_raise_raw`. Otherwise `LaunchTierUnavailable` (7019). |
 
-Data layout (Borsh): `disc [60,8,52,165,149,222,130,152]` · `vanity_seed u64 LE` · `name` · `symbol` · `uri`. Each string is a `u32 LE` length followed by UTF-8 bytes.
+Data layout (Borsh): `disc [60,8,52,165,149,222,130,152]` · `vanity_seed u64 LE` · `name` · `symbol` · `uri` · `graduation_tier u8` (optional). Each string is a `u32 LE` length followed by UTF-8 bytes.
 
 **Accounts**
 
@@ -453,38 +487,40 @@ Data layout (Borsh): `disc [60,8,52,165,149,222,130,152]` · `vanity_seed u64 LE
 | 0 | `creator` |  | ✓ | ✓ | Pays rent for every account created here; recorded as `market.creator`. |
 | 1 | `config` | `["config"]` |  |  | Global config. `current_fee_config_version` is the u32 at account offset 105. |
 | 2 | `fee_config` | `["fee_config", version:u32 LE]` |  |  | Must be the **current** version (`config.current_fee_config_version`); otherwise `StaleFeeConfig` (6305). |
-| 3 | `collateral_config` | `["collateral", mint_main]` |  |  | The wSOL listing. Also sets `min_trade_amount`. |
-| 4 | `mint_main` | `So11111111111111111111111111111111111111112` |  |  | Pinned to wSOL: launch markets are SOL-only. |
+| 3 | `collateral_config` | `["collateral", mint_main]` |  |  | The collateral's listing. Also sets `min_trade_amount`. On non-wSOL collateral its launch raises must be set (`set_collateral_launch_params`). |
+| 4 | `mint_main` |  |  |  | The collateral mint: wSOL or any listed collateral (no longer pinned to wSOL). |
 | 5 | `mint_token` | `["mint", args.vanity_seed]` | ✓ |  | The new Token-2022 mint (created here). |
 | 6 | `market` | `["market", mint_token]` | ✓ |  | The new market. |
-| 7 | `vault` | `["vault", market]` | ✓ |  | SOL vault (wSOL token account). Holds the raise until graduation. |
-| 8 | `creator_claim` | `["creator_claim", market]` | ✓ |  | Creator-fee account (wSOL). |
+| 7 | `vault` | `["vault", market]` | ✓ |  | Collateral vault (token account of `mint_main`). Holds the raise until graduation. |
+| 8 | `creator_claim` | `["creator_claim", market]` | ✓ |  | Creator-fee account (token account of `mint_main`). |
 | 9 | `inventory` | `["collateral_vault", market]` | ✓ |  | Market-token account owned by the market PDA; receives the 1B supply. Same seeds as a curve market's `collateral_vault`. |
-| 10 | `token_program_main` | `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` |  |  | SPL Token (owns wSOL). |
+| 10 | `token_program_main` |  |  |  | The token program that owns `mint_main`: SPL Token (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`, the owner of wSOL) or Token-2022 (`TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`). |
 | 11 | `token_program` | `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb` |  |  | Token-2022 (the market mint). |
 | 12 | `system_program` | `11111111111111111111111111111111` |  |  |  |
 | 13 | `event_authority` | `["__event_authority"]` |  |  | Anchor event-CPI authority. |
 | 14 | `program` |  |  |  | This program. |
 
-**Errors:** `MetadataTooLong` 6300, `InvalidVanitySuffix` 6301, `ReservedName` 6302, `NoFeeConfigPublished` 6304, `StaleFeeConfig` 6305, `MetadataEmpty` 6315.
+**Remaining accounts:** `[0]` optional Raydium `support_mint` whitelist (`["support_mint", mint_main]` under CP-Swap). Required for a Token-2022 collateral with extensions CP-Swap does not support, e.g. the xStocks SPCX (`DNXemJve6PSP5XZEpAR571i6tpLkdrVbj3NjZGnrKidc`) and NVDA (`7q8YuLKZrKXtdkPwohw81NcuBREC1GEcSTFKJkAknYec`) on mainnet. Omit it for wSOL, SPL Token and other poolable collateral. See [Token-2022 collateral and xStocks](#token-2022-collateral-and-xstocks).
+
+**Errors:** `MetadataTooLong` 6300, `InvalidVanitySuffix` 6301, `ReservedName` 6302, `NoFeeConfigPublished` 6304, `StaleFeeConfig` 6305, `MetadataEmpty` 6315, `LaunchTierUnavailable` 7019, `LaunchCollateralNotPoolable` 7020 (Raydium cannot pool the collateral: unsupported extension and no valid whitelist), `InvalidSupportMintAccount` 7023 (remaining `[0]` is not the whitelist for this collateral).
 
 ---
 
 ### 12. `launch_buy`
 
-Buy with an exact SOL amount, while the market is bonding.
+Buy with an exact collateral amount (raw `mint_main`), while the market is bonding.
 
 1. The fee comes off the top, split team / creator.
 2. The net amount fills the effective curve (floor band, ramp, curve).
 3. Tokens are **transferred from the inventory**, not minted. The floor does not move.
 
-**Partial fill at the cap.** If `cash_in` buys more than the tokens left under `sale_cap`, the buy fills **exactly** the remaining tokens. Only the cash that fill needs is taken (cost grossed up for the fee). The rest of `cash_in` stays in the buyer's wSOL ATA, and the closing unwrap returns it. `BuyEvent.cash_in` reports the cash actually used. That buy sets `launch_phase = 1` and emits `LaunchReadyEvent`.
+**Partial fill at the cap.** If `cash_in` buys more than the tokens left under `sale_cap`, the buy fills **exactly** the remaining tokens. Only the cash that fill needs is taken (cost grossed up for the fee). The rest of `cash_in` stays in the buyer's collateral account (on wSOL the closing unwrap returns it). `BuyEvent.cash_in` reports the cash actually used. That buy sets `launch_phase = 1` and emits `LaunchReadyEvent`.
 
 **Args**
 
 | Name | Type | Meaning |
 |---|---|---|
-| `cash_in` | `u64` | Lamports to spend (fee included). Must be ≥ `market.min_trade_amount`. |
+| `cash_in` | `u64` | Collateral to spend, raw `mint_main` (lamports on wSOL), fee included. Must be ≥ `market.min_trade_amount`. |
 | `min_token_out` | `u64` | Slippage gate on tokens received (raw, 9 decimals). |
 
 Data: `disc [207,238,3,20,23,255,115,170]` · `cash_in u64 LE` · `min_token_out u64 LE`.
@@ -495,15 +531,15 @@ Data: `disc [207,238,3,20,23,255,115,170]` · `cash_in u64 LE` · `min_token_out
 |---|---|---|---|---|---|
 | 0 | `buyer` |  |  | ✓ | **Read-only signer**: signs and pays from `buyer_cash` (owner or delegate). |
 | 1 | `market` | `["market", mint_token]` | ✓ |  | Must be a launch market in phase 0. |
-| 2 | `vault` | `["vault", market]` | ✓ |  | Receives the net SOL. |
+| 2 | `vault` | `["vault", market]` | ✓ |  | Receives the net collateral. |
 | 3 | `inventory` | `["collateral_vault", market]` | ✓ |  | Source of the tokens. |
 | 4 | `creator_claim` | `["creator_claim", market]` | ✓ |  | Creator fee leg. |
-| 5 | `team_vault` | `["team_vault", mint_main]` | ✓ |  | Team fee leg (shared by every SOL market). |
-| 6 | `mint_main` | wSOL |  |  |  |
+| 5 | `team_vault` | `["team_vault", mint_main]` | ✓ |  | Team fee leg (shared by every market on this collateral). |
+| 6 | `mint_main` | `market.mint_main` |  |  | The collateral mint. |
 | 7 | `mint_token` | `market.mint_token` |  |  | Read-only: nothing is minted. |
-| 8 | `buyer_cash` |  | ✓ |  | Any wSOL account the buyer can spend from. **Must already exist and hold `cash_in`**: wrap first. |
+| 8 | `buyer_cash` |  | ✓ |  | Any collateral account (`mint_main`) the buyer can spend from. **Must already exist and hold `cash_in`**: on wSOL, wrap first. |
 | 9 | `buyer_token` |  | ✓ |  | Receives the tokens. Any **existing** token account of `mint_token`, any owner. Not created by the program: create it first (idempotent ATA). The market's own accounts are refused (`ProtocolAccountAsReceiver`, 7018). |
-| 10 | `token_program_main` | SPL Token |  |  |  |
+| 10 | `token_program_main` | owner of `mint_main` |  |  | The collateral's token program (SPL Token or Token-2022). |
 | 11 | `token_program` | Token-2022 |  |  |  |
 | 12 | `associated_token_program` | `ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL` |  |  | Unused — kept so the account list does not change. |
 | 13 | `system_program` | `11111111111111111111111111111111` |  |  | Unused — kept so the account list does not change. |
@@ -525,7 +561,7 @@ Sell tokens back into the curve while the market is bonding. The tokens **return
 | Name | Type | Meaning |
 |---|---|---|
 | `token_in` | `u64` | Tokens to sell (raw, 9 decimals). |
-| `min_cash_out` | `u64` | Slippage gate on the lamports received, after the fee. |
+| `min_cash_out` | `u64` | Slippage gate on the collateral received (raw `mint_main`), after the fee. |
 | `k_hint` | `Option<u128>` | Optional: pass `None` and the program computes it on-chain. |
 
 Data: `disc [72,99,58,220,83,244,8,82]` · `token_in u64 LE` · `min_cash_out u64 LE` · `k_hint` (Borsh option: `0` for `None`).
@@ -540,11 +576,11 @@ Data: `disc [72,99,58,220,83,244,8,82]` · `token_in u64 LE` · `min_cash_out u6
 | 3 | `inventory` | `["collateral_vault", market]` | ✓ |  | Receives the tokens sold. |
 | 4 | `creator_claim` | `["creator_claim", market]` | ✓ |  | Creator fee leg. |
 | 5 | `team_vault` | `["team_vault", mint_main]` | ✓ |  | Team fee leg. |
-| 6 | `mint_main` | wSOL |  |  |  |
+| 6 | `mint_main` | `market.mint_main` |  |  | The collateral mint. |
 | 7 | `mint_token` | `market.mint_token` |  |  |  |
-| 8 | `seller_cash` |  | ✓ |  | Receives the payout. Any **existing** token account of wSOL, any owner. Not created by the program: create it first (idempotent ATA). The market's own accounts are refused (`ProtocolAccountAsReceiver`, 7018). Close it afterwards to unwrap. |
+| 8 | `seller_cash` |  | ✓ |  | Receives the payout. Any **existing** token account of `mint_main`, any owner. Not created by the program: create it first (idempotent ATA under the collateral's token program). The market's own accounts are refused (`ProtocolAccountAsReceiver`, 7018). On wSOL, close it afterwards to unwrap. |
 | 9 | `seller_token` |  | ✓ |  | Source of `token_in`: any account of `mint_token` the seller can spend from. |
-| 10 | `token_program_main` | SPL Token |  |  |  |
+| 10 | `token_program_main` | owner of `mint_main` |  |  | The collateral's token program (SPL Token or Token-2022). |
 | 11 | `token_program` | Token-2022 |  |  |  |
 | 12 | `associated_token_program` | `ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL` |  |  | Unused — kept so the account list does not change. |
 | 13 | `system_program` | `11111111111111111111111111111111` |  |  | Unused — kept so the account list does not change. |
@@ -554,6 +590,173 @@ Data: `disc [72,99,58,220,83,244,8,82]` · `token_in u64 LE` · `min_cash_out u6
 **Events:** `SellEvent`. `book_shortfall` is the part of the curve value removed by the backing clamp. `LaunchCurveRefitEvent` when the sell updates the market's curve fields.
 
 **Errors:** `LaunchWrongPhase` 7013, `ProtocolAccountAsReceiver` 7018, `DustTrade` 6403, `SupplyUnderflow` 6501 (`token_in` > tokens sold), `DustOutput` 6404, `TradeBelowMinimum` 6401 (gross below `min_trade_amount`), `SlippageExceeded` 6405.
+
+---
+
+### Graduation and LP fees (crank)
+
+`graduate` and `claim_lp_fees` are signed by Rise's crank key only (`NotCrank`, 7015). Integrators never build them; the tables below are there to recognise these transactions. Addresses shown are mainnet (the devnet build pins the devnet crank, CP-Swap, lock and fee accounts; read them from a devnet IDL).
+
+- **`graduate`** (disc `[45,235,225,181,17,218,64,130]`, no args) moves a filled market (phase `1`) into its Raydium CPMM pool and locks the LP. It emits `MarketGraduatedEvent` with `emit!` (see [Indexing](./INDEXING_PRO.md#launch-events)). The collateral side uses the collateral's token program (`token_program_main`), the market token side uses Token-2022, and the LP mint and fee NFT use SPL Token (`spl_token_program`, new, right after `token_program`). **Remaining accounts:** `[0]` optional Raydium `support_mint` whitelist; the program re-checks it and forwards it to CP-Swap `initialize_v2` as its only remaining account.
+- **`claim_lp_fees`** (disc `[72,86,212,142,60,38,74,75]`, no args) collects the locked LP's fees, swaps the token half back into the collateral and splits it between the collateral's `team_vault` and the market's `creator_claim`. It emits `LpFeesClaimedEvent`. New `spl_token_program` right after `token_program`.
+
+#### `graduate` accounts
+
+| # | Account | Seeds / address | W | S | Notes |
+|---|---|---|---|---|---|
+| 0 | `crank` | Rise crank key | ✓ | ✓ | The crank (mainnet `6MiYw9XyBhQmvhEW2X1N8JY6tQGuyeDZF4zCin3iQsFB`). |
+| 1 | `market` | `["market", market.mint_token]` | ✓ |  |  |
+| 2 | `vault` |  | ✓ |  | The market vault (collateral). Emptied into the pool. |
+| 3 | `inventory` |  | ✓ |  | Token inventory `["collateral_vault", market]`. |
+| 4 | `mint_token` |  |  |  |  |
+| 5 | `mint_main` |  |  |  | The collateral mint. |
+| 6 | `pool_authority` | `["pool_auth", market]` | ✓ |  | Pool creator and payer of the Raydium rents; owns the fee NFT. |
+| 7 | `pool` | `["launch_pool", market]` | ✓ |  |  |
+| 8 | `fee_nft_mint` | `["launch_nft", market]` | ✓ |  |  |
+| 9 | `raydium.amm_config` |  |  |  |  |
+| 10 | `raydium.cpmm_authority` |  |  |  |  |
+| 11 | `raydium.lp_mint` |  | ✓ |  |  |
+| 12 | `raydium.creator_lp_token` |  | ✓ |  |  |
+| 13 | `raydium.token_0_vault` |  | ✓ |  |  |
+| 14 | `raydium.token_1_vault` |  | ✓ |  |  |
+| 15 | `raydium.create_pool_fee` | `DNXgeM9EiiaAbaWvwjHj9fQQLAX5ZsfHyvmYUNRAdNC8` | ✓ |  |  |
+| 16 | `raydium.observation_state` |  | ✓ |  |  |
+| 17 | `raydium.cpmm_program` | `CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C` |  |  |  |
+| 18 | `lock.lock_authority` |  |  |  |  |
+| 19 | `lock.fee_nft_account` |  | ✓ |  |  |
+| 20 | `lock.locked_liquidity` |  | ✓ |  |  |
+| 21 | `lock.locked_lp_vault` |  | ✓ |  |  |
+| 22 | `lock.metadata_account` |  | ✓ |  |  |
+| 23 | `lock.metadata_program` | `metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s` |  |  |  |
+| 24 | `lock.lock_program` | `LockrWmn6K5twhz3y9w1dQERbmgSaRkfnTeTKbpofwE` |  |  |  |
+| 25 | `token_program_main` |  |  |  | The collateral's token program (SPL Token or Token-2022): the vault side. |
+| 26 | `token_program` |  |  |  | Token-2022: the market mint. |
+| 27 | `spl_token_program` | `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` |  |  | **New.** SPL Token: the LP mint, the fee NFT and their ATAs, whatever the collateral. |
+| 28 | `associated_token_program` | `ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL` |  |  |  |
+| 29 | `system_program` | `11111111111111111111111111111111` |  |  |  |
+| 30 | `rent` | `SysvarRent111111111111111111111111111111111` |  |  |  |
+
+#### `claim_lp_fees` accounts
+
+| # | Account | Seeds / address | W | S | Notes |
+|---|---|---|---|---|---|
+| 0 | `payer` | Rise crank key | ✓ | ✓ | The crank. |
+| 1 | `market` | `["market", market.mint_token]` |  |  |  |
+| 2 | `pool_authority` | `["pool_auth", market]` |  |  |  |
+| 3 | `mint_token` |  |  |  |  |
+| 4 | `mint_main` |  |  |  |  |
+| 5 | `pool` | `["launch_pool", market]` | ✓ |  |  |
+| 6 | `raydium.cpmm_program` | `CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C` |  |  |  |
+| 7 | `raydium.cpmm_authority` |  |  |  |  |
+| 8 | `raydium.amm_config` |  |  |  |  |
+| 9 | `raydium.creator_fee_share` |  |  |  |  |
+| 10 | `raydium.lp_mint` |  | ✓ |  |  |
+| 11 | `raydium.token_0_vault` |  | ✓ |  |  |
+| 12 | `raydium.token_1_vault` |  | ✓ |  |  |
+| 13 | `raydium.observation_state` |  | ✓ |  |  |
+| 14 | `raydium.memo_program` | `MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr` |  |  |  |
+| 15 | `lock.lock_authority` |  |  |  |  |
+| 16 | `lock.fee_nft_account` |  | ✓ |  |  |
+| 17 | `lock.locked_liquidity` |  | ✓ |  |  |
+| 18 | `lock.locked_lp_vault` |  | ✓ |  |  |
+| 19 | `lock.lock_program` | `LockrWmn6K5twhz3y9w1dQERbmgSaRkfnTeTKbpofwE` |  |  |  |
+| 20 | `cash_landing` |  | ✓ |  | **`pool_authority`'s ATA of `mint_main` under the collateral's token program.** Created by CP-Swap on the first claim. |
+| 21 | `token_landing` |  | ✓ |  | `pool_authority`'s ATA of the market token (Token-2022). |
+| 22 | `team_vault` | `["team_vault", mint_main]` | ✓ |  | Receives the team share (collateral). |
+| 23 | `creator_claim` |  | ✓ |  | Receives the creator share (collateral). |
+| 24 | `token_program_main` |  |  |  | The collateral's token program (SPL Token or Token-2022). |
+| 25 | `token_program` |  |  |  | Token-2022: the market token. |
+| 26 | `spl_token_program` | `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` |  |  | **New.** SPL Token: the LP mint and the fee NFT, whatever the collateral. |
+| 27 | `associated_token_program` | `ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL` |  |  |  |
+| 28 | `system_program` | `11111111111111111111111111111111` |  |  |  |
+| 29 | `event_authority` |  |  |  |  |
+| 30 | `program` |  |  |  |  |
+
+---
+
+### Listing a collateral for launch markets (admin)
+
+Both steps are admin instructions, signed by `config.admin`. wSOL needs neither: its tiers are constants.
+
+1. **List the collateral** with `set_collateral_config(min_trade_amount)`, as for curve markets. This runs the Token-2022 extension screen and creates the collateral's team vault. Unchanged.
+2. **Set its launch raises** with `set_collateral_launch_params(raise_25k_raw, raise_69k_raw)`.
+
+**`set_collateral_launch_params`**
+
+Data: `disc [21,213,82,107,76,136,241,25]` · `raise_25k_raw u64 LE` · `raise_69k_raw u64 LE`.
+
+| Name | Type | Meaning |
+|---|---|---|
+| `raise_25k_raw` | `u64` | Raise `R` of tier 1, raw units of the collateral. `0` = tier not offered. |
+| `raise_69k_raw` | `u64` | Raise `R` of tier 2, raw units of the collateral. `0` = tier not offered. |
+
+| # | Account | Seeds / source | W | S | Notes |
+|---|---|---|---|---|---|
+| 0 | `admin` |  |  | ✓ | Must be `config.admin`. Pays nothing. |
+| 1 | `config` | `["config"]` |  |  | Validates the admin. |
+| 2 | `mint_main` |  |  |  | The collateral mint; its owner program decides whether Raydium can pool it. |
+| 3 | `collateral_config` | `["collateral", mint_main]` | ✓ |  | The existing listing (step 1 comes first). |
+| 4 | `event_authority` | `["__event_authority"]` |  |  | Anchor event-CPI authority. |
+| 5 | `program` |  |  |  | This program. |
+
+**Remaining accounts:** `[0]` optional Raydium `support_mint` whitelist, for a Token-2022 collateral CP-Swap only pools through it (see below).
+
+Rules:
+
+- `0` turns a tier off; `0, 0` turns launch markets off on this collateral. `0, 0` skips the poolable check, so launches can always be turned off, even after Raydium closes a whitelist.
+- A non-zero raise must be within `[1_000_000, 10_000_000_000_000]` raw (`LAUNCH_MIN_RAISE_RAW`, `LAUNCH_MAX_RAISE_RAW`); otherwise `InvalidLaunchRaise` (7021).
+- wSOL is refused with `LaunchParamsNotForWsol` (7022).
+- A collateral Raydium cannot pool fails with `LaunchCollateralNotPoolable` (7020); a remaining `[0]` that is not this collateral's whitelist fails with `InvalidSupportMintAccount` (7023).
+- Emits `CollateralLaunchParamsSetEvent { mint_main, raise_25k_raw, raise_69k_raw }`.
+- Only markets created afterwards are affected: `P0` and `launch_raise_raw` are frozen in each market at creation. `set_collateral_config` never writes the raises, so retuning `min_trade_amount` keeps them. Every collateral listed before the upgrade reads `[0, 0]` (launches off) until the admin sets its raises.
+
+The raises live in `CollateralConfig.launch_raise_raw: [u64; 2]` (tier 1 = `[0]`, tier 2 = `[1]`), carved out of `reserved` (32 → 16 bytes); the account size is unchanged.
+
+---
+
+### Token-2022 collateral and xStocks
+
+A launch market that fills but cannot graduate has to be refused up front, so the program checks that Raydium CP-Swap can pool the collateral in `set_collateral_launch_params`, in `init_launch_market` and again in `graduate`:
+
+- **SPL Token mint**: accepted.
+- **Token-2022 mint whose every extension CP-Swap supports**: accepted. After Rise's own collateral screen only MetadataPointer, TokenMetadata and ScaledUiAmount can occur.
+- **Any other Token-2022 mint** (for example the xStocks: PermanentDelegate, Pausable, DefaultAccountState, ConfidentialTransferMint, TransferHook, ScaledUiAmount): accepted only through **Raydium's per-mint whitelist**.
+
+**Raydium's `support_mint` whitelist.** CP-Swap keeps a `SupportMintAssociated` account at PDA `["support_mint", mint]` under the CP-Swap program (`CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C` on mainnet, `DRaycpLY18LhpbydsBWbVJtxpNv9oXPgjRSfpF2bWpYb` on devnet). Layout: 8-byte discriminator, `bump: u8`, `mint: Pubkey`, padding (105 bytes). Pass it as the **first remaining account** of `set_collateral_launch_params`, `init_launch_market` and `graduate`. The program checks its address, owner (CP-Swap), discriminator and stored mint: a wrong account fails with `InvalidSupportMintAccount` (7023); a missing whitelist, or one Raydium never created or has since closed, fails with `LaunchCollateralNotPoolable` (7020). Collateral that needs no whitelist takes no remaining account.
+
+Mainnet whitelists:
+
+| Mint | `support_mint` PDA |
+|---|---|
+| SPCX `SPCXxcqXj6e5dJDVNovHN8744zkbhM2bYudU45BimGb` | `DNXemJve6PSP5XZEpAR571i6tpLkdrVbj3NjZGnrKidc` |
+| NVDA `NVDAVuiB7hwd3m5Wa1JuHNovPaPG6BH1QNztbKFxNjv` | `7q8YuLKZrKXtdkPwohw81NcuBREC1GEcSTFKJkAknYec` |
+
+**Issuer powers carry over to launch markets.** The admin decides which issuers to trust when listing.
+
+- **Pausable**: while the mint is paused every transfer fails, so buys, sells, graduation and fee claims revert until it is unpaused. No funds move.
+- **Permanent delegate**: the issuer can move collateral out of the market's vault, or out of the Raydium pool after graduation. The curve then promises more than the vault holds, and the last sells revert.
+- **Freeze authority** (if retained): the issuer can freeze the market's vault or the pool's accounts.
+- **Whitelist removal**: Raydium can close a `support_mint` account. Markets on that collateral that have not graduated can no longer graduate.
+
+---
+
+### Accepted risk: a full market stuck before graduation
+
+This risk is accepted by design; the program does not guard against it.
+
+Once the sale cap is sold the market is in phase `1`. From then on `launch_buy` and `launch_sell` are refused (`LaunchWrongPhase`, 7013) and `graduate` is the only exit. There is no refund path and no way back to bonding.
+
+On wSOL nothing outside Rise and Raydium can block `graduate`. On any other collateral a third party can make it fail, for a while or for good:
+
+- **Raydium** closes the collateral's `support_mint` whitelist (`graduate` fails with `LaunchCollateralNotPoolable`), or changes CP-Swap so it no longer accepts the mint;
+- **the issuer** switches the mint's default account state to frozen, sets a transfer hook, or freezes the market's vault, so the pool's token accounts or the transfer into them fail;
+- **the issuer** pauses the mint: every transfer fails until it is unpaused.
+
+While the block lasts, the whole raise sits in the market's vault and buyers hold tokens they can neither sell back to the curve nor trade in a pool. If the block is permanent, the raise has no exit for anyone. The program itself loses nothing: the vault and the inventory stay intact, and `graduate` succeeds as soon as the block is lifted.
+
+Mitigation is operational only: Rise lists for launch only collaterals whose issuer and Raydium status it trusts, monitors the whitelist and mint state of every launch-enabled collateral, and turns launches off with `set_collateral_launch_params(0, 0)` at the first sign of trouble. That stops new markets but does not unstick markets already in phase `1`.
+
+**For integrators:** prefer wSOL markets, or collateral that needs no Raydium whitelist, and surface this risk to users on other collateral.
 
 ---
 
@@ -567,11 +770,11 @@ PDA seed: `["market", mint_token]`. The fields an integrator or indexer reads:
 |---|---|---|
 | `version` | u8 | `2` |
 | `curve_kind` | u8 | `0` = Linear, `1` = HingedExponential, `3` = LaunchExponential (launch markets), `2` = retired launch curve (not tradeable) |
-| `token_decimals` | u8 | Equal to **both** mints' decimals (v2 invariant) |
+| `token_decimals` | u8 | Equal to **both** mints' decimals on curve markets (v2 invariant). **Not** on launch markets: the token always has 9 decimals, whatever the collateral's (USDC 6, xStocks 8). |
 | `flags` | u16 | See the flag table below |
 | `creator` | Pubkey | Reassignable via `update_market` |
 | `mint_token` | Pubkey | The market token mint (PDA seed) |
-| `mint_main` | Pubkey | Collateral mint (USDC / SOL) |
+| `mint_main` | Pubkey | Collateral mint (any listed collateral) |
 | `vault` | Pubkey | Single cash vault (holds both ledgers) |
 | `collateral_vault` | Pubkey | Locked collateral tokens |
 | `creator_claim` | Pubkey | Creator-fee accrual account |
@@ -631,6 +834,8 @@ All `0` on classic curve markets. See [Launch markets](#launch-markets).
 | `sale_cap` | u64 | Tokens sold on the curve (raw); `719e15` |
 | `pool_authority_bump` | u8 | Bump of the pool-authority PDA `["pool_auth", market]` |
 | `graduated_slot` | u64 | Slot of the migration; `0` until graduated |
+| `graduation_tier` | u8 | Offset 698. `0` = 85 SOL, `1` = 25k, `2` = 69k |
+| `launch_raise_raw` | u64 | Offset 699. Target raise `R`, raw `mint_main` (85e9 / 100e9 / 277e9 on wSOL). Informational; no on-chain logic reads it. **`0` = not recorded** (launch market created before the upgrade): derive the tier from `char_params[0]` against the wSOL `P0` constants. |
 
 ---
 

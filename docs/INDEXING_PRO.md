@@ -36,7 +36,7 @@ Recipe:
 | **`[post]` fields are snapshots** | `floor_price`, `token_supply`, `floor_reserve`, `price_reserve`, `total_debt`, `total_collateral`, `cum_net_inflow` and the geometry memos (`x1`, `x2`, `m_x1`, `y_shift`) are the market state **after** the tx — never read the `Market` account back. |
 | **Payloads are self-contained** | `market` + actor (`buyer`/`seller`/`owner`/`creator`) are in every event. Instruction accounts are only needed for the position escrow (`position`, `collateral_vault`) and `init_market`'s vault pubkeys. |
 | **`state_seq` orders everything** | Monotone per market. Apply state in `state_seq` order; drop any event ≤ the last one stored (keep its history row). |
-| **Missing trailing bytes = 0 / empty** | Events append fields over time (`book_shortfall`, `y_shift`, `heal_spread`, `total_debt` on sells; `total_debt` on buys; `reflection_bps`, `market_kind` on init; `migration_fee` on graduation; `entries` on distribution). |
+| **Missing trailing bytes = 0 / empty** | Events append fields over time (`book_shortfall`, `y_shift`, `heal_spread`, `total_debt` on sells; `total_debt` on buys; `reflection_bps`, `market_kind`, `graduation_tier`, `launch_raise_raw` on init; `migration_fee` on graduation; `entries` on distribution). |
 
 ## Price-feed essentials
 
@@ -46,7 +46,7 @@ Index these first — the rest is enrichment:
 |---|---|---|
 | `stateSeq` | every event | ordering / dedup key |
 | `market` + actor | every event | row identity, per-user history |
-| `tokenOut` · `tokenIn`, `gross`, `payout` | Buy / Sell | swap legs (RAW). Buy price = `(cashIn − fee − reflection) / tokenOut`; sell price = `gross / tokenIn` — decimals cancel (v2: token decimals == collateral decimals) |
+| `tokenOut` · `tokenIn`, `gross`, `payout` | Buy / Sell | swap legs (RAW). Buy price = `(cashIn − fee − reflection) / tokenOut`; sell price = `gross / tokenIn`. Decimals cancel on curve markets (token decimals == collateral decimals) but **not** on launch markets on non-9-decimal collateral: see [Computing prices](#computing-prices--market-cap) |
 | `cashIn`, `fee` | Buy / Sell | volume + exact per-swap protocol fee |
 | `tokenSupply` **[post]** | trades | market cap; the curve's `x` |
 | `floorReserve` / `priceReserve` **[post]** | trades | TVL / backing |
@@ -65,6 +65,7 @@ Everything else (`glideCredit`, `x2`, `yShift`, `mX1`, `bookShortfall`, `healSpr
 | `BorrowEvent` | `56 08 8c ce d7 b3 76 c9` |
 | `BuyEvent` | `67 f4 52 1f 2c f5 77 77` |
 | `CollateralConfigSetEvent` | `3d 2e b8 69 8b 89 37 70` |
+| `CollateralLaunchParamsSetEvent` | `55 b7 a5 64 2e a5 1d 28` |
 | `ConfigInitializedEvent` | `16 a7 c0 32 dc 14 0a 47` |
 | `CreatorFeesClaimedEvent` | `28 89 c8 28 9a 85 ea fb` |
 | `DepositEvent` | `78 f8 3d 53 1f 8e 6b 90` |
@@ -109,6 +110,7 @@ Everything else (`glideCredit`, `x2`, `yShift`, `mX1`, `bookShortfall`, `healSpr
 | `ReflectionEpochOpenedEvent` / `ReflectionDistributedEvent` | reflection epoch | holder reward rows |
 | `ReflectionEpochClosedEvent` | `close_reflection_epoch` | epoch settled; `pool − total_distributed` was not paid out |
 | `ConfigInitializedEvent` / `AdminProposedEvent` / `AdminAcceptedEvent` / `FeeConfigPublishedEvent` / `CollateralConfigSetEvent` | global admin | usually ignorable by market indexers |
+| `CollateralLaunchParamsSetEvent` | `set_collateral_launch_params` (admin) | the launch raises offered per collateral (see [Admin events](#admin-events)); useful for UI tier pickers and progress targets |
 
 Ordering across all of them: apply state writes only when the event's `stateSeq` is greater than the last one you stored for that scope — stale events keep their history rows but must not touch state.
 
@@ -362,10 +364,14 @@ Discriminator: `[70, 173, 96, 202, 100, 143, 45, 25]`
 | `hinge_x` | u64 | Hinge of the hinged-exponential family (0 for linear). Appended last, per the prefix-compatibility rule above. |
 | `reflection_bps` | u16 | Reflection tax pinned at creation (bps of the trade): 0 / 100 / 300. |
 | `market_kind` | u8 | `0` = curve market, `1` = launch market (`init_launch_market`) |
+| `graduation_tier` | u8 | Launch markets: `0` = 85 SOL, `1` = 25k, `2` = 69k. `0` on curve markets. |
+| `launch_raise_raw` | u64 | Launch markets: target raise `R` in raw `mint_main` (85e9 / 100e9 / 277e9 on wSOL). `0` on curve markets and on launch markets created before the upgrade. |
 
-> `hingeX`, `reflectionBps` and `marketKind` are appended fields — decode them as `0` if the payload is short (older markets).
+> `hingeX`, `reflectionBps`, `marketKind`, `graduationTier` and `launchRaiseRaw` are appended fields — decode them as `0` if the payload is short (older markets). A launch market with `launchRaiseRaw == 0` has no recorded tier: derive it from `char_params[0]` (see [Reading a launch market](./PROGRAM_PRO.md#reading-a-launch-market)).
 >
-> A launch market's `init_launch_market` has no curve args: its `char_params` are fixed (`[P0, P0·k, P0, k]`, `curve_kind = 3`) and are read from the `Market` account.
+> `decimals` is the market token's decimals. On a launch market on non-wSOL collateral it can differ from the collateral's decimals (read those from the `mint_main` mint).
+>
+> A launch market's `init_launch_market` has no curve args: its `char_params` (`curve_kind = 3`) are fixed by the collateral and tier, `[P0, P0·k, P0, k]` on wSOL and the pure form `[P0, 0, P0, k]` on other collateral, and are read from the `Market` account.
 
 ### MarketFlagsSetEvent
 Discriminator: `[58, 254, 223, 22, 195, 116, 134, 114]`
@@ -460,7 +466,7 @@ Discriminator: `[171, 226, 187, 175, 75, 174, 244, 139]`
 
 ## Launch events
 
-Launch markets (`market_kind = 1`, see [Launch markets](./PROGRAM_PRO.md#launch-markets)) reuse the trade events. On `BuyEvent` / `SellEvent`, `floorReserve` **[post]** is the SOL vault balance, and `priceReserve` and `totalDebt` are `0`. Their floor is raised only by `raise_floor_preserve_area` (a normal `FloorRaisedEvent`). Four events are specific to launch markets:
+Launch markets (`market_kind = 1`, see [Launch markets](./PROGRAM_PRO.md#launch-markets)) reuse the trade events. On `BuyEvent` / `SellEvent`, `floorReserve` **[post]** is the collateral vault balance (raw `mint_main`), and `priceReserve` and `totalDebt` are `0`. Their floor is raised only by `raise_floor_preserve_area` (a normal `FloorRaisedEvent`). Four events are specific to launch markets:
 
 ### LaunchCurveRefitEvent
 Discriminator: `[153, 165, 112, 49, 198, 112, 13, 33]`
@@ -478,7 +484,7 @@ Emitted by a `launch_sell` that updates the market's curve fields (after the `Se
 | `ramp_scalar` | u128 | Ramp scalar (Q64.64) |
 | `floor` | u128 | Floor (unchanged) |
 | `end_price` | u128 | Price at the sale cap (unchanged) |
-| `target_area` | u128 | Area to the sale cap before (Q64.64 lamports) |
+| `target_area` | u128 | Area to the sale cap before (Q64.64 raw `mint_main`) |
 | `area` | u128 | Area to the sale cap after |
 | `mode` | u8 | How it was solved |
 | `evals` | u8 | Evaluations used |
@@ -507,32 +513,55 @@ Emitted by `graduate`: the market is migrated to its Raydium CPMM pool (phase `2
 | `lp_mint` | pubkey | Pool LP mint |
 | `locked_liquidity` | pubkey | Raydium lock state of the LP |
 | `fee_nft_mint` | pubkey | Fee NFT that owns the locked LP |
-| `sol_amount` | u64 | Lamports moved from the vault into the pool |
+| `sol_amount` | u64 | Collateral moved from the vault into the pool, raw `mint_main` (lamports on wSOL; the name predates other collateral) |
 | `token_amount` | u64 | Tokens moved from the inventory into the pool (raw) |
 | `lp_amount` | u64 | LP minted and permanently locked |
 | `state_seq` | u64 |  |
 | `slot` | u64 |  |
-| `migration_fee` | u64 | Lamports kept from the raise to pay for the migration (Raydium's creation fee plus rents). Appended, so decode it as `0` if the payload is short. |
+| `migration_fee` | u64 | wSOL only: lamports kept from the raise to pay for the migration (Raydium's creation fee plus rents). Always `0` on other collateral, where the whole vault goes into the pool and the crank pays. Appended, so decode it as `0` if the payload is short. |
 
 ### LpFeesClaimedEvent
 Discriminator: `[103, 80, 242, 19, 212, 41, 44, 71]`
 
-Emitted when Rise collects a graduated market's pool fees. Everything is paid out in SOL.
+Emitted when Rise collects a graduated market's pool fees. Everything is paid out in the market's collateral: the `sol_*` names predate other collateral, and every amount is raw `mint_main` (lamports on wSOL).
 
 | Field | Type | Description |
 |---|---|---|
 | `market` | pubkey |  |
-| `sol_team` | u64 | SOL to the team vault |
-| `sol_creator` | u64 | SOL to the market's `creator_claim` (claimable with `claim_creator_fees`) |
+| `sol_team` | u64 | Collateral to the team vault |
+| `sol_creator` | u64 | Collateral to the market's `creator_claim` (claimable with `claim_creator_fees`) |
 | `creator_fee_sol` | u64 | Part of `sol_team + sol_creator` that came from Raydium's pool-creator fee |
-| `tokens_swapped` | u64 | Token-side LP fees swapped back to SOL on the pool |
-| `sol_from_swap` | u64 | SOL received for them |
+| `tokens_swapped` | u64 | Token-side LP fees swapped back to the collateral on the pool |
+| `sol_from_swap` | u64 | Collateral received for them |
+
+---
+
+## Admin events
+
+### CollateralLaunchParamsSetEvent
+Discriminator: `[85, 183, 165, 100, 46, 165, 29, 40]`
+
+Emitted by `set_collateral_launch_params` (see [Listing a collateral for launch markets](./PROGRAM_PRO.md#listing-a-collateral-for-launch-markets-admin)). Only markets created afterwards use the new raises; existing markets keep theirs (`Market.launch_raise_raw`).
+
+| Field | Type | Description |
+|---|---|---|
+| `mint_main` | pubkey | The collateral |
+| `raise_25k_raw` | u64 | Tier 1 raise, raw `mint_main`; `0` = tier not offered |
+| `raise_69k_raw` | u64 | Tier 2 raise, raw `mint_main`; `0` = tier not offered |
 
 ---
 
 ## Computing prices & market cap
 
-All amounts in events are **raw** (smallest units). Because v2 enforces `tokenDecimals == collateralDecimals`, a raw-collateral ÷ raw-token ratio is **already** the whole-unit price — the decimal factors cancel. That makes trade prices trivial to compute, no curve maths required.
+All amounts in events are **raw** (smallest units). On curve markets v2 enforces `tokenDecimals == collateralDecimals`, so a raw-collateral ÷ raw-token ratio is **already** the whole-unit price — the decimal factors cancel. That makes trade prices trivial to compute, no curve maths required.
+
+**Launch markets on non-wSOL collateral are the exception.** The token always has 9 decimals, the collateral may not (USDC 6, xStocks 8). Convert with:
+
+```
+whole price = raw ratio × 10^(tokenDecimals − collateralDecimals)
+```
+
+with `tokenDecimals` = `MarketInitializedEvent.decimals` and `collateralDecimals` read from the `mint_main` mint (or its `CollateralConfig`). On wSOL launch markets both are 9 and the factor is 1. The same factor applies to Q64.64 prices (`floor_price`, `char_params[0]`, spot) below.
 
 ### Q64.64 → decimal
 
@@ -554,14 +583,16 @@ function q64ToPrice(q64: bigint, digits = 12): number {
 /** Average fill price of a buy, in whole collateral per whole token.
  *  `reflection` is 0 on a non-reflection market, else the amount from the
  *  matching ReflectionAccruedEvent (join on market + stateSeq). */
-function buyPrice(ev: BuyEvent, reflection = 0n): number {
+function buyPrice(ev: BuyEvent, reflection = 0n, decimalsFactor = 1): number {
   const curveCash = ev.cashIn - ev.fee - reflection; // cash that hit the curve
-  return Number(curveCash) / Number(ev.tokenOut);     // decimals cancel
+  // decimalsFactor = 10 ** (tokenDecimals - collateralDecimals): 1 except on
+  // launch markets whose collateral does not have 9 decimals.
+  return (Number(curveCash) / Number(ev.tokenOut)) * decimalsFactor;
 }
 
 /** Average price a sell executed at (pre-fee curve value ÷ tokens). */
-function sellPrice(ev: SellEvent): number {
-  return Number(ev.gross) / Number(ev.tokenIn);
+function sellPrice(ev: SellEvent, decimalsFactor = 1): number {
+  return (Number(ev.gross) / Number(ev.tokenIn)) * decimalsFactor;
 }
 ```
 
@@ -581,8 +612,10 @@ const floorPrice = q64ToPrice(floorQ64);
 ### Market cap
 
 ```ts
-const decimals = marketInit.decimals;
-// price = last trade price (or spot, below); tokenSupply is RAW from any [post] field
+const decimals = marketInit.decimals;            // the market token's decimals
+// price = last trade price (or spot, below) in WHOLE collateral per WHOLE token,
+// i.e. already multiplied by decimalsFactor on launch markets with a non-9-decimal
+// collateral; tokenSupply is RAW from any [post] field
 function marketCap(price: number, tokenSupplyRaw: bigint): number {
   const supplyWhole = Number(tokenSupplyRaw) / 10 ** decimals;
   return price * supplyWhole;                  // in collateral; × collateral-USD for USD

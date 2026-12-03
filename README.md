@@ -42,7 +42,7 @@ Build directly on the Rise Solana program. Full control over transactions, accou
 
 ## Rise Pro (v2)
 
-The next-generation single-program design: hinged-exponential curve, floor ledger, lending, leverage, floor raises and holder reflection rewards — all in one Anchor program (`Market.version == 2`).
+The next-generation single-program design: hinged-exponential curve, floor ledger, lending, leverage, floor raises, holder reflection rewards and launch markets (on SOL or any listed collateral) — all in one Anchor program (`Market.version == 2`).
 
 → [**Program (Pro)**](./docs/PROGRAM_PRO.md)
 → [**Indexing & Events (Pro)**](./docs/INDEXING_PRO.md)
