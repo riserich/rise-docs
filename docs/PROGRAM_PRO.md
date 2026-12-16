@@ -719,7 +719,7 @@ The raises live in `CollateralConfig.launch_raise_raw: [u64; 2]` (tier 1 = `[0]`
 A launch market that fills but cannot graduate has to be refused up front, so the program checks that Raydium CP-Swap can pool the collateral in `set_collateral_launch_params`, in `init_launch_market` and again in `graduate`:
 
 - **SPL Token mint**: accepted.
-- **Token-2022 mint whose every extension CP-Swap supports**: accepted. After Rise's own collateral screen only MetadataPointer, TokenMetadata and ScaledUiAmount can occur.
+- **Token-2022 mint whose every extension CP-Swap supports**: accepted. After Rise's own collateral screen only MetadataPointer, TokenMetadata and ScaledUiAmount can occur, plus TransferFeeConfig on launch markets (see [Transfer-fee collateral](#transfer-fee-collateral-launch-markets-only)).
 - **Any other Token-2022 mint** (for example the xStocks: PermanentDelegate, Pausable, DefaultAccountState, ConfidentialTransferMint, TransferHook, ScaledUiAmount): accepted only through **Raydium's per-mint whitelist**.
 
 **Raydium's `support_mint` whitelist.** CP-Swap keeps a `SupportMintAssociated` account at PDA `["support_mint", mint]` under the CP-Swap program (`CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C` on mainnet, `DRaycpLY18LhpbydsBWbVJtxpNv9oXPgjRSfpF2bWpYb` on devnet). Layout: 8-byte discriminator, `bump: u8`, `mint: Pubkey`, padding (105 bytes). Pass it as the **first remaining account** of `set_collateral_launch_params`, `init_launch_market` and `graduate`. The program checks its address, owner (CP-Swap), discriminator and stored mint: a wrong account fails with `InvalidSupportMintAccount` (7023); a missing whitelist, or one Raydium never created or has since closed, fails with `LaunchCollateralNotPoolable` (7020). Collateral that needs no whitelist takes no remaining account.
@@ -737,6 +737,21 @@ Mainnet whitelists:
 - **Permanent delegate**: the issuer can move collateral out of the market's vault, or out of the Raydium pool after graduation. The curve then promises more than the vault holds, and the last sells revert.
 - **Freeze authority** (if retained): the issuer can freeze the market's vault or the pool's accounts.
 - **Whitelist removal**: Raydium can close a `support_mint` account. Markets on that collateral that have not graduated can no longer graduate.
+
+---
+
+### Transfer-fee collateral (launch markets only)
+
+A Token-2022 collateral with the `TransferFeeConfig` extension can back a **launch market**. Token-2022 withholds `fee(amount) = min(ceil(amount · bps / 10⁴), maximum_fee)` at the destination of every transfer, using the fee schedule of the current epoch.
+
+- **Where it is accepted:** `set_collateral_config` and `init_launch_market` accept such a mint. `init_market` still refuses it with `CollateralExtensionNotAllowed`, so a curve market never sits on a fee mint. A mint cannot gain an extension after it is created. No new instruction, account or event field: the IDL is unchanged.
+- **`launch_buy`:** the buyer bears the fee. The vault leg (`cash_in − creator leg − team leg`) arrives less its transfer fee, and the curve is filled on what actually reaches the vault. When a buy fills the sale cap, the program grosses the cost up so the vault still receives enough, and leaves the rest in the buyer's account. The creator and team legs also arrive less their own fee; their counters stay gross, and the claims pay out the real balances.
+- **`launch_sell`:** the payout leaves the vault and the seller receives it less the transfer fee. `min_cash_out` is checked on **what the seller receives**.
+- **`graduate`:** Raydium receives the vault less the transfer fee, so the pool opens that much under the last curve price. `MarketGraduatedEvent.sol_amount` is the amount sent. A vault holding withheld fees cannot be closed, so it stays open and the crank pays its rent. Only the mint's withdraw-withheld authority (the issuer) can collect those fees.
+- **`claim_lp_fees`:** the swap minimum is taken after the transfer fee.
+- **Quotes:** read the mint's `TransferFeeConfig` and pick the schedule for the current epoch (newer schedule from its epoch on, older one before). The Rust Jupiter crate and the backend quotes already do this.
+
+**Accepted issuer power.** The fee authority can raise the fee, up to 100%, effective two epochs later. Buyers are protected by `min_token_out` and sellers by `min_cash_out`.
 
 ---
 
