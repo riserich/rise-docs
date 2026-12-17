@@ -375,6 +375,8 @@ Sweep a market's accrued creator fees. Signed by whoever is **currently** `marke
 
 ## Launch markets
 
+> Launch markets are Rise **V3**. For a short overview and integration checklist, see [Rise V3: launch markets](./LAUNCH_V3.md).
+
 A launch market (`market_kind = 1`) is a fixed-supply token on SOL or on any listed collateral the admin has enabled for launches. It sells on a fixed exponential curve until a sale cap is filled, then migrates automatically to a Raydium CPMM pool whose LP is locked forever. The collateral (`mint_main`) and the graduation tier (the raise) are picked at creation. Three instructions are user-facing: [`init_launch_market`](#11-init_launch_market), [`launch_buy`](#12-launch_buy) and [`launch_sell`](#13-launch_sell). Migration (`graduate`) is run by Rise's crank. Nobody else can call it, and nothing is needed from the integrator.
 
 The classic instructions (`buy`, `sell`, `deposit`, `borrow`, `leverage_*`, `raise_floor_excess_liquidity`, reflection) reject a launch market with `NotForLaunchMarket` (7012). The permissionless `raise_floor_preserve_area` does work on launch markets: it is the only thing that raises their floor (Rise's crank sends it after buys). `claim_creator_fees` works as on any market.
@@ -460,7 +462,7 @@ On any other collateral:
 
 Pass the collateral's token program (SPL Token or Token-2022) as `token_program_main`. A paused Token-2022 collateral (xStocks are Pausable) makes buys and sells revert until the issuer unpauses it.
 
-Use 200k CU for a buy and **400k CU for a sell**. The program creates no accounts: the receiving account must already exist. Every account below is a fixed derivation from the mint, so no lookup is needed beyond the market account.
+Use 200k CU for a buy and **500k CU for a sell** (a sell landing in the floor band recomputes the curve on-chain; worst measured ≈ 393k CU). The program creates no accounts: the receiving account must already exist. Every account below is a fixed derivation from the mint, so no lookup is needed beyond the market account.
 
 ---
 

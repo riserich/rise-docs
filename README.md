@@ -48,6 +48,12 @@ The next-generation single-program design: hinged-exponential curve, floor ledge
 → [**Indexing & Events (Pro)**](./docs/INDEXING_PRO.md)
 → [**IDL (JSON)**](./idl/rise_pro.json)
 
+## Rise V3 (launch markets)
+
+Rise's launch mode: a fixed-supply token sold on a floor-backed curve on Rise, then migrated to a locked Raydium CPMM pool. Same Rise Pro program and IDL; a V3 market is a `Market` with **`market_kind == 1`**, traded with `launch_buy` / `launch_sell` while bonding.
+
+→ [**Rise V3: launch markets (overview and integration)**](./docs/LAUNCH_V3.md)
+
 ## Program IDs
 
 | | Address |
