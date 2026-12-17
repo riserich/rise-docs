@@ -555,7 +555,7 @@ Emitted by `set_collateral_launch_params` (see [Listing a collateral for launch 
 
 All amounts in events are **raw** (smallest units). On curve markets v2 enforces `tokenDecimals == collateralDecimals`, so a raw-collateral ÷ raw-token ratio is **already** the whole-unit price — the decimal factors cancel. That makes trade prices trivial to compute, no curve maths required.
 
-**Launch markets on non-wSOL collateral are the exception.** The token always has 9 decimals, the collateral may not (USDC 6, xStocks 8). Convert with:
+**Launch markets on non-wSOL collateral are the exception.** The token always has 9 decimals, the collateral may not (USDC 6, xStocks 6, ZEC and cbBTC 8). Convert with:
 
 ```
 whole price = raw ratio × 10^(tokenDecimals − collateralDecimals)

@@ -386,7 +386,7 @@ The classic instructions (`buy`, `sell`, `deposit`, `borrow`, `leverage_*`, `rai
 | | |
 |---|---|
 | Collateral | **wSOL** (`So11111111111111111111111111111111111111112`, SPL Token), or **any collateral listed with `set_collateral_config` whose launch raises are set** with [`set_collateral_launch_params`](#listing-a-collateral-for-launch-markets-admin). The collateral can be an SPL Token or a Token-2022 mint (see [Token-2022 collateral and xStocks](#token-2022-collateral-and-xstocks)). Trades go through the trader's collateral account; on wSOL that means wrap before a buy and unwrap after, on any other collateral there is no wrap. |
-| Token | Token-2022, **9 decimals**, ticker suffix `rise` (vanity mint), inline metadata. On non-wSOL collateral the token's 9 decimals can differ from the collateral's (USDC 6, xStocks 8): `token_decimals` is not the collateral's decimals there. |
+| Token | Token-2022, **9 decimals**, vanity mint address ending in `rise`, inline metadata. On non-wSOL collateral the token's 9 decimals can differ from the collateral's (USDC 6, xStocks 6, ZEC and cbBTC 8): `token_decimals` is not the collateral's decimals there. |
 | Total supply | **1,000,000,000** tokens (`1e18` raw). All of it is minted once into the market's inventory at creation, then the **mint authority is revoked**. |
 | Sale cap (`sale_cap`) | **719,000,000** tokens (`719e15` raw), sold on the curve. The other **281,000,000** tokens seed the Raydium pool. |
 | Curve | `P(x) = P0 · e^(k·x)`, where `x` = tokens sold (`market.token_supply`, raw). It is **×10** from the first token to the cap (`k · sale_cap = ln 10`), with the same `k` (`LAUNCH_CURVE_K_Q96` = 253_726_823_297) on every launch market. No creator parameters: `P0` is fixed by the collateral and tier. **wSOL:** `char_params = [P0, P0·k, P0, k]` with the tier constants `LAUNCH_CURVE_P0_Q64` = 557_934_140_483 (tier 0), `LAUNCH_CURVE_P0_25K_Q64` = 656_393_106_450 (tier 1) and `LAUNCH_CURVE_P0_69K_Q64` = 1_818_208_904_868 (tier 2). **Other collateral:** the pure form `char_params = [P0, 0, P0, k]` with `P0 = floor(R · LAUNCH_CURVE_K_Q96 / (9 · 2^32))` (`p0_from_raise`), `R` = the tier's raise. `P0` is frozen in the market at creation. |
@@ -422,7 +422,7 @@ Decode the `Market` account with the IDL. The fields a script needs:
 
 | Need | Read |
 |---|---|
-| Is it a launch market? | `market_kind == 1` (u8 at account offset **679**). To list them, `getProgramAccounts` with `dataSize = 725` and `memcmp { offset: 679, bytes: [1] }`. |
+| Is it a launch market? | `market_kind == 1` (u8 at account offset **679**). To list them, `getProgramAccounts` with `dataSize = 725` and `memcmp { offset: 679, bytes: "2" }` (base58 of the byte `1`). |
 | Phase | `launch_phase` (u8 at offset **680**) |
 | Tokens sold (`x`) | `token_supply` |
 | Sale cap | `sale_cap` (u64 at offset **681**) |
@@ -438,7 +438,7 @@ The account size (725) and every other offset are unchanged by these two fields.
 
 `curve_kind = 2` marks a market from a retired launch curve. Those markets are frozen and cannot be traded.
 
-**Quoting.** A buy first takes the fee off `cash_in` (`fee = ceil(cash_in × buy_fee_mbps / 1e6)`), then fills the net amount along the effective curve (floor band, ramp, curve) built from the market's current fields. An off-chain quote must reproduce the program's fixed-point math to land on the exact raw amount. The [SDK](https://github.com/riserich/SDK) ships a bit-exact mirror: `v2.quoteLaunchBuy(market, cashIn, vaultBalance)` and `v2.quoteLaunchSell(market, tokenIn, vaultBalance)`; `v2.launchSpotPrice` gives the current price.
+**Quoting.** A buy first takes the fee off `cash_in` (`fee = ceil(cash_in × buy_fee_mbps / 1e6)`), then fills the net amount along the effective curve (floor band, ramp, curve) built from the market's current fields. An off-chain quote must reproduce the program's fixed-point math to land on the exact raw amount. The published [SDK](https://github.com/riserich/SDK) (`@riserich/sdk` 0.6.x) predates the program now on mainnet: its launch quotes (`v2.quoteLaunchBuy`, `v2.quoteLaunchSell`, `v2.launchSpotPrice`) ignore floor raises and refits, its builders are wSOL-only, and its `launch_sell` lacks the `k_hint` byte. Until SDK 0.7.0 is released, use the REST API quote or the Rust [Jupiter crate](https://github.com/riserich/rise-jupiter-amm-sdk), which is bit-exact against the current program.
 
 The pure curve form (`char_params[1] == 0`, `m == 0`) is stored at creation only on non-wSOL markets, and every amount and price there is in raw `mint_main` at the collateral's decimals. An off-chain mirror that hardcodes the SOL tier constants, the 85 SOL raise or the `[P0, P0·k, …]` shape will misquote those markets: read `char_params` and `launch_raise_raw` from the account. The program's parity vectors (`VEC25K` and `VEC69K` for the wSOL tiers, `VECUSDC25K` and `VECUSDC69K` for the pure form, in `programs/rise/src/instructions/launch/mod.rs`) are the reference to test a mirror against. Check that your SDK version's launch mirror handles the pure form before quoting non-wSOL markets.
 
@@ -787,7 +787,7 @@ PDA seed: `["market", mint_token]`. The fields an integrator or indexer reads:
 |---|---|---|
 | `version` | u8 | `2` |
 | `curve_kind` | u8 | `0` = Linear, `1` = HingedExponential, `3` = LaunchExponential (launch markets), `2` = retired launch curve (not tradeable) |
-| `token_decimals` | u8 | Equal to **both** mints' decimals on curve markets (v2 invariant). **Not** on launch markets: the token always has 9 decimals, whatever the collateral's (USDC 6, xStocks 8). |
+| `token_decimals` | u8 | Equal to **both** mints' decimals on curve markets (v2 invariant). **Not** on launch markets: the token always has 9 decimals, whatever the collateral's (USDC 6, xStocks 6, ZEC and cbBTC 8). |
 | `flags` | u16 | See the flag table below |
 | `creator` | Pubkey | Reassignable via `update_market` |
 | `mint_token` | Pubkey | The market token mint (PDA seed) |
